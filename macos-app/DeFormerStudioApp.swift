@@ -160,6 +160,8 @@ final class StemAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var playingPath: String? = nil
     @Published var isPlaying: Bool = false
     @Published var progress: Double = 0.0
+    @Published var currentTime: TimeInterval = 0
+    @Published var duration: TimeInterval = 0
     private var player: AVAudioPlayer?
     private var timer: Timer?
 
@@ -186,11 +188,22 @@ final class StemAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
             p.play()
             player = p
             playingPath = path
+            duration = p.duration
+            currentTime = 0
+            progress = 0
             isPlaying = true
             startTimer()
         } catch {
             print("Audio playback error: \(error)")
         }
+    }
+
+    func seek(to fraction: Double) {
+        guard let p = player, p.duration > 0 else { return }
+        let clamped = max(0.0, min(1.0, fraction))
+        p.currentTime = clamped * p.duration
+        currentTime = p.currentTime
+        progress = clamped
     }
 
     func stop() {
@@ -201,13 +214,17 @@ final class StemAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         playingPath = nil
         isPlaying = false
         progress = 0.0
+        currentTime = 0
+        duration = 0
     }
 
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, let p = self.player, p.duration > 0 else { return }
+                self.currentTime = p.currentTime
+                self.duration = p.duration
                 self.progress = p.currentTime / p.duration
             }
         }
@@ -1397,7 +1414,7 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Text(meta?.title ?? item.stem.capitalized)
                         .font(.caption.weight(.semibold))
@@ -1406,10 +1423,38 @@ struct ContentView: View {
                     if isPlaying {
                         MiniEqualizerBars()
                     }
+                    Spacer(minLength: 0)
+                    if isCurrent && player.duration > 0 {
+                        let cur = Int(player.currentTime)
+                        let dur = Int(player.duration)
+                        Text(String(format: "%d:%02d/%d:%02d", cur / 60, cur % 60, dur / 60, dur % 60))
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundColor(.cyan.opacity(0.85))
+                    }
                 }
                 if isCurrent {
-                    ProgressView(value: player.progress)
-                        .tint(.cyan)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.14))
+                                .frame(height: 5)
+                            Capsule()
+                                .fill(
+                                    LinearGradient(colors: [.cyan, .blue], startPoint: .leading, endPoint: .trailing)
+                                )
+                                .frame(width: max(4, geo.size.width * CGFloat(player.progress)), height: 5)
+                        }
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let frac = Double(value.location.x / max(1, geo.size.width))
+                                    player.seek(to: frac)
+                                }
+                        )
+                    }
+                    .frame(height: 12)
                 }
             }
 
