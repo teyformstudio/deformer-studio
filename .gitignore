@@ -1,0 +1,10 @@
+.venv/
+DeFormer-repo/
+DeFormer Studio.app/
+__pycache__/
+*.pyc
+.DS_Store
+*.pt
+*.wav
+*.flac
+*.mp3
