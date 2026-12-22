@@ -312,6 +312,7 @@ final class SeparatorViewModel: ObservableObject {
             ?? (bundleRes?.appendingPathComponent("backend/separate_worker.py").path ?? "backend/separate_worker.py")
 
         let pyCandidates: [String?] = [
+            bundleRes?.appendingPathComponent("runtime/bin/python3").path,
             bundleRes?.appendingPathComponent("venv/bin/python3").path,
             bundleParent.appendingPathComponent(".venv/bin/python3").path,
             "\(home)/Library/Application Support/DeFormerStudio/venv/bin/python3",
@@ -523,9 +524,13 @@ final class SeparatorViewModel: ObservableObject {
 
     func cancelSeparation() {
         stopElapsedTimer()
-        currentProcess?.terminate()
+        if let proc = currentProcess, proc.isRunning {
+            proc.terminate()
+        }
         currentProcess = nil
         isRunning = false
+        progressPercent = 0
+        elapsedSeconds = nil
         etaText = ""
         stageText = "Cancelled."
     }
@@ -1495,7 +1500,11 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { inside in
-                    if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+                    if inside {
+                        NSCursor.pointingHand.set()
+                    } else {
+                        NSCursor.arrow.set()
+                    }
                 }
                 .help("Open teyform.studio")
             }

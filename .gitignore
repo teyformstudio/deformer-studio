@@ -1,4 +1,5 @@
 .venv/
+dist/
 DeFormer-repo/
 DeFormer Studio.app/
 __pycache__/

@@ -77,8 +77,10 @@ def emit(event_type: str, **payload) -> None:
 
 
 def find_ffmpeg() -> Optional[str]:
-    """Locate ffmpeg binary on macOS."""
+    """Locate ffmpeg binary (bundled first, then Homebrew/PATH)."""
+    bundled = PROJECT_ROOT / "bin" / "ffmpeg"
     for candidate in (
+        str(bundled) if bundled.is_file() else None,
         shutil.which("ffmpeg"),
         "/opt/homebrew/bin/ffmpeg",
         "/usr/local/bin/ffmpeg",
@@ -366,15 +368,13 @@ def separate_window_optimized(
         normalized=True,
         return_complex=True,
     )
+    use_fp16 = device == "mps"
     spec = (
         torch.view_as_real(spec_c)
         .permute(0, 3, 1, 2)
         .reshape(B, 2 * C, *spec_c.shape[-2:])
-        .to(device)
+        .to(device=device, dtype=torch.float16 if use_fp16 else torch.float32)
     )
-
-    use_fp16 = device == "mps"
-    ac_ctx = torch.autocast("mps", dtype=torch.float16) if use_fp16 else contextlib.nullcontext()
 
     def _decode_single_slot(xk, levels, slot_idx: Optional[int], summed: bool = False):
         for fusion, upsample, (skip, sizes, sizes_in) in zip(
@@ -403,49 +403,46 @@ def separate_window_optimized(
         return wav.view(C, -1)[..., :L]
 
     with torch.no_grad():
-        with ac_ctx:
-            latent, levels = model._encode(spec)
+        latent, levels = model._encode(spec)
+        if device == "mps":
+            torch.mps.synchronize()
+
+        # Run De-Mix bottleneck block-by-block with brief yields so GPU doesn't freeze macOS UI
+        bn = model.bottleneck
+        Bb, Cb, Fr, T = latent.shape
+        h = bn.expand(latent.permute(0, 2, 3, 1)).view(Bb, Fr, T, bn.n_slots, bn.width)
+        h = h.permute(0, 3, 1, 2, 4) + bn.embed
+        for block in bn.blocks:
+            h = block(h)
+            if device == "mps":
+                torch.mps.synchronize()
+                time.sleep(0.005)
+        slots = bn.contract(h) * bn.affine_scale + bn.affine_shift  # [1, K, Fr, T, C]
+        slots_c = slots.permute(0, 1, 4, 2, 3)  # [1, K, C, Fr, T]
+
+        # Decide which slot indices we actually need to decode
+        vocals_idx = model.cfg.sources.index("vocals")
+        need_indices = set(slot_indices)
+        all_non_vocal = [idx for idx in range(model.n_slots) if idx != vocals_idx]
+        decode_all_for_inst = include_instrumental and (len(need_indices) > 3)
+        if decode_all_for_inst:
+            need_indices.update(all_non_vocal)
+
+        decoded_specs: Dict[int, torch.Tensor] = {}
+        for k in sorted(need_indices):
+            decoded_specs[k] = _decode_single_slot(slots_c[:, k], levels, slot_idx=k)
             if device == "mps":
                 torch.mps.synchronize()
 
-            # Run De-Mix bottleneck block-by-block with brief yields so GPU doesn't freeze macOS UI
-            bn = model.bottleneck
-            Bb, Cb, Fr, T = latent.shape
-            h = bn.expand(latent.permute(0, 2, 3, 1)).view(Bb, Fr, T, bn.n_slots, bn.width)
-            h = h.permute(0, 3, 1, 2, 4) + bn.embed
-            for block in bn.blocks:
-                h = block(h)
-                if device == "mps":
-                    torch.mps.synchronize()
-                    time.sleep(0.005)
-            slots = bn.contract(h) * bn.affine_scale + bn.affine_shift  # [1, K, Fr, T, C]
-            slots_c = slots.permute(0, 1, 4, 2, 3)  # [1, K, C, Fr, T]
-
-            # Decide which slot indices we actually need to decode
-            vocals_idx = model.cfg.sources.index("vocals")
-            need_indices = set(slot_indices)
-            # If user wants instrumental AND all 12 stems aren't all requested, we can either
-            # decode all non-vocal stems or use exact sum if all 12 are requested.
-            all_non_vocal = [idx for idx in range(model.n_slots) if idx != vocals_idx]
-            decode_all_for_inst = include_instrumental and (len(need_indices) > 3)
-            if decode_all_for_inst:
-                need_indices.update(all_non_vocal)
-
-            decoded_specs: Dict[int, torch.Tensor] = {}
-            for k in sorted(need_indices):
-                decoded_specs[k] = _decode_single_slot(slots_c[:, k], levels, slot_idx=k)
-                if device == "mps":
-                    torch.mps.synchronize()
-
-            inst_spec = None
-            if include_instrumental and not decode_all_for_inst:
-                # Fast exact-latent instrumental decode in a single pass (saves 10 decoder runs!)
-                non_vocal_sum = sum(slots[:, idx] for idx in all_non_vocal)  # [1, Fr, T, C]
-                inst_spec = _decode_single_slot(
-                    non_vocal_sum.permute(0, 3, 1, 2), levels, slot_idx=None, summed=True
-                )
-                if device == "mps":
-                    torch.mps.synchronize()
+        inst_spec = None
+        if include_instrumental and not decode_all_for_inst:
+            # Fast exact-latent instrumental decode in a single pass (saves 10 decoder runs!)
+            non_vocal_sum = sum(slots[:, idx] for idx in all_non_vocal)  # [1, Fr, T, C]
+            inst_spec = _decode_single_slot(
+                non_vocal_sum.permute(0, 3, 1, 2), levels, slot_idx=None, summed=True
+            )
+            if device == "mps":
+                torch.mps.synchronize()
 
     out_wavs: Dict[str, torch.Tensor] = {}
     for k in slot_indices:
@@ -493,6 +490,8 @@ def cmd_separate(args: argparse.Namespace) -> None:
     emit("stage", stage="loading_model", message=f"Loading {args.model} on {device.upper()}...")
     t_start = time.time()
     model = load_model(ckpt_path, device=device)
+    if device == "mps":
+        model = model.half()
     separator = Separator(model, overlap=args.overlap, batch_size=1)
 
     emit("stage", stage="loading_audio", message=f"Decoding {input_path.name}...")
@@ -521,6 +520,7 @@ def cmd_separate(args: argparse.Namespace) -> None:
     seg = model.cfg.segment_samples
     n_model = wav_model.shape[-1]
     wav_padded = torch.nn.functional.pad(wav_model.float().cpu(), (0, max(0, seg - n_model)))
+    del wav, wav_model
     starts = separator._window_starts(wav_padded.shape[-1])
     total_windows = len(starts)
 
